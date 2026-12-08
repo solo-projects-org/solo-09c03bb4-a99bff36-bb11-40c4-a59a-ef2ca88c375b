@@ -1,0 +1,36 @@
+services:
+  dual-tower-train:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Override for faster mirrors if the build network is slow, e.g.
+        #   TORCH_INDEX_URL=https://mirrors.aliyun.com/pytorch-wheels/cpu \
+        #   PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+        #   docker compose up --build
+        TORCH_VERSION: ${TORCH_VERSION:-2.5.1+cpu}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: gsb-dual-tower-train:1.0.0
+    container_name: dual-tower-train-api
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      # Feature widths / embedding width must match the payloads you send;
+      # the committed samples use 6 image features, 5 text features, D=4.
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      IMAGE_FEATURE_DIM: "${IMAGE_FEATURE_DIM:-6}"
+      TEXT_FEATURE_DIM: "${TEXT_FEATURE_DIM:-5}"
+      EMBED_DIM: "${EMBED_DIM:-4}"
+      LEARNING_RATE: "${LEARNING_RATE:-0.05}"
+      FIXED_INIT_SEED: "${FIXED_INIT_SEED:-20241208}"
+      INIT_SCALE: "${INIT_SCALE:-0.1}"
+      DEFAULT_SCORE_CAP: "${DEFAULT_SCORE_CAP:-4096}"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 10s
+      timeout: 4s
+      start_period: 25s
+      retries: 5

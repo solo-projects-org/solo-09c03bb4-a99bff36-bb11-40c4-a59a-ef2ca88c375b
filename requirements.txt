@@ -1,0 +1,12 @@
+# Application + verification dependencies (versions tested in this workspace).
+# PyTorch is installed separately as the CPU-only wheel so that the large
+# CUDA-enabled PyPI wheels are never pulled:
+#   pip install torch==2.5.1+cpu --index-url https://download.pytorch.org/whl/cpu
+# The Dockerfile performs that step itself.
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+requests==2.32.3
+httpx==0.28.1
+pytest==8.3.4
+numpy==2.2.1
