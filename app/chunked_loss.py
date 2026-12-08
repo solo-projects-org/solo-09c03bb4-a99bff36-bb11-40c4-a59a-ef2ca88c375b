@@ -26,7 +26,28 @@ i.e. each direction applies a full-candidate softmax, takes the negative log
 of the *sum of positive probabilities* per row/column, averages per side and
 merges the two means with equal weight.
 
-The backward implements the exact analytic gradient::
+Numerical stability (this is the whole reason the kernel looks the way it
+does).  Naive ``exp(s - logsumexp(s))`` style formulations break in two ways
+on legal float64 inputs:
+
+* **Huge tied scores** (e.g. every ``s_ij == 2**55``): the log-sum-exp and
+  the positive log-sum-exp both round to the same float, so subtracting them
+  cancels the true ``log(#candidates)`` contribution to zero and the loss
+  silently becomes 0.  Likewise ``exp(s_ij - lse)`` rounds to 1 for *every*
+  entry instead of ``1/#candidates``, producing enormous bogus gradients.
+* **Huge score gaps** (e.g. a negative 800 points above a positive):
+  ``exp(s_ij - lse_tile)`` overflows to ``+inf`` on tiles that do not contain
+  the row/column maximum, and ``inf * 0`` (from the positive mask) is NaN.
+  NaN gradients then poison the tower weights and every later batch.
+
+Both pass below therefore use the **max-shift** form exclusively.  Every
+exponential is ``exp(s - line_max)`` with ``line_max`` the running maximum of
+that exact row/column, so every exponent is ``<= 0``: no overflow is possible,
+and the softmax denominator ``sum exp(s - max)`` always contains the
+``exp(0) = 1`` term of the maximiser instead of subtracting two huge rounded
+log-sum-exps.  Positive distributions are built with
+``mask * exp(s - positive_line_max)`` (the mask is applied *before* the
+exponential, never as ``inf * 0`` afterwards).  The analytic backward is::
 
     dL/ds_ij = 0.5 * ( 1/M * (softmax_row(s_i)_j - qT_ij)
                      + 1/N * (softmax_col(s_j)_i - qI_ij) )
@@ -44,6 +65,21 @@ from typing import Iterator, Sequence
 import torch
 
 NEG_INF = float("-inf")
+
+
+class NonFiniteComputationError(RuntimeError):
+    """Raised when a score/loss/gradient leaves the finite float64 range.
+
+    The caller (``TrainingState``) converts this into an HTTP 422 whole-step
+    rejection *before* any weight mutation, so the towers keep their previous
+    values and the next valid batch trains exactly as if this request had
+    never been sent.
+    """
+
+    def __init__(self, stage: str, reason: str):
+        super().__init__(f"{stage}: {reason}")
+        self.stage = stage
+        self.reason = reason
 
 
 # --------------------------------------------------------------------------- #
@@ -120,7 +156,7 @@ def build_positive_index_lists(
 
 
 # --------------------------------------------------------------------------- #
-# Tile masks and stable online log-sum-exp accumulation
+# Tile masks
 # --------------------------------------------------------------------------- #
 def _row_positive_mask(
     r0: int, r1: int, c0: int, c1: int, pos_cols_by_row: Sequence[Sequence[int]]
@@ -148,20 +184,48 @@ def _col_positive_mask(
     return mask
 
 
-def _merge_online(
+def _merge_running_max(
     max_acc: torch.Tensor,
     sum_acc: torch.Tensor,
     idx: torch.Tensor,
     tile_max: torch.Tensor,
-    tile_sum_rel: torch.Tensor,
+    tile_sum: torch.Tensor,
 ) -> None:
-    """Merge per-line tile statistics into running stable LSE accumulators.
+    """Fold a tile's per-line max-shift stats into running accumulators.
 
-    ``max_acc[k]`` / ``sum_acc[k]`` describe ``sum exp(x - max_acc)`` over all
-    tiles seen so far for global line ``idx[k]``.  ``tile_max`` is the per-line
-    max inside this tile (``-inf`` for lines with no relevant entry) and
-    ``tile_sum_rel`` is ``sum exp(x - tile_max)`` (0 for empty lines).
-    Inactive (empty) lines are left untouched.
+    ``tile_sum[k]`` is ``sum exp(x_tile - tile_max[k])`` *inside this tile*
+    (so the maximising entry contributes exactly 1).  Afterwards ``sum_acc``
+    holds ``sum exp(x_global - max_acc)`` over every tile seen for the line.
+    The first tile touching a line starts from the mathematical identity
+    ``exp(-inf) = 0`` (handled explicitly, since ``exp(-inf - finite)`` would
+    emit NaN gradients on some autograd paths).
+    """
+    old_max = max_acc[idx]
+    new_max = torch.maximum(old_max, tile_max)
+    first_tile = torch.isneginf(old_max)
+    shifted_old = torch.where(
+        first_tile,
+        torch.zeros_like(old_max),
+        torch.exp(old_max - new_max),
+    )
+    sum_acc[idx] = (
+        sum_acc[idx] * shifted_old + tile_sum * torch.exp(tile_max - new_max)
+    )
+    max_acc[idx] = new_max
+
+
+def _merge_positive_sums(
+    max_acc: torch.Tensor,
+    sum_acc: torch.Tensor,
+    idx: torch.Tensor,
+    tile_max: torch.Tensor,
+    tile_sum: torch.Tensor,
+) -> None:
+    """Fold positive-only per-line tile stats into the running accumulators.
+
+    Lines whose tile contains no positive entry have ``tile_max = -inf`` /
+    ``tile_sum = 0`` and are simply skipped (their accumulators stay at the
+    initial empty state).
     """
     active = torch.isfinite(tile_max)
     if not bool(active.any()):
@@ -169,46 +233,22 @@ def _merge_online(
     sel = active.nonzero(as_tuple=False).flatten()
     ai = idx[sel]
     tm = tile_max[sel]
-    ts = tile_sum_rel[sel]
+    ts = tile_sum[sel]
 
     old_max = max_acc[ai]
-    old_sum = sum_acc[ai]
     new_max = torch.maximum(old_max, tm)
-    sum_acc[ai] = (
-        old_sum * torch.exp(old_max - new_max)
-        + ts * torch.exp(tm - new_max)
+    first_tile = torch.isneginf(old_max)
+    shifted_old = torch.where(
+        first_tile,
+        torch.zeros_like(old_max),
+        torch.exp(old_max - new_max),
     )
+    sum_acc[ai] = sum_acc[ai] * shifted_old + ts * torch.exp(tm - new_max)
     max_acc[ai] = new_max
 
 
-def _tile_positive_stats(
-    T: torch.Tensor, mask: torch.Tensor, dim: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-line positive max and relative sum for one tile.
-
-    Returns ``(tile_max, tile_sum_rel)``; lines with no positive entry get
-    ``(-inf, 0)``.  No NaN is produced for empty lines.
-    """
-    masked = T.masked_fill(~mask, NEG_INF)
-    tile_max = masked.max(dim=dim).values  # -inf where the whole line is masked
-    safe_max = torch.where(
-        torch.isfinite(tile_max), tile_max, torch.zeros_like(tile_max)
-    )
-    # Multiply by the mask so masked-out scores never contribute; safe_max is
-    # finite everywhere, hence the subtraction below is always finite.
-    rel = torch.exp(T - _unsqueeze_dim(safe_max, dim, T.dim())) * mask.to(T.dtype)
-    tile_sum_rel = rel.sum(dim=dim)
-    return tile_max, tile_sum_rel
-
-
-def _unsqueeze_dim(v: torch.Tensor, dim: int, ndim: int) -> torch.Tensor:
-    if ndim == 2:
-        return v.unsqueeze(1) if dim == 1 else v.unsqueeze(0)
-    raise RuntimeError(f"unsupported rank {ndim}")
-
-
 # --------------------------------------------------------------------------- #
-# Chunked statistics / loss (used by the custom Function forward)
+# Chunked stable statistics (used by the custom Function forward)
 # --------------------------------------------------------------------------- #
 def chunked_statistics(
     P: torch.Tensor,
@@ -216,12 +256,14 @@ def chunked_statistics(
     pos_cols_by_row: Sequence[Sequence[int]],
     pos_rows_by_col: Sequence[Sequence[int]],
     cap: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Run the bounded tile pass and return the four per-line log-sum-exps.
+) -> dict:
+    """Bounded tile pass returning the max-shift softmax statistics.
 
-    Returns ``(lse_row, lp_row, lse_col, lp_col, tile_count)`` where
-    ``lse_row[i] = log sum_j s_ij``, ``lp_row[i] = log sum_{j in PosT(i)} s_ij``
-    and the column analogues.
+    The returned dict holds, per row/column, the running maximum and the
+    shifted exponential total ``sum exp(s - max)`` for both the full candidate
+    set and the positive-only set.  Log-sum-exps are reconstructed as
+    ``max + log(sum)`` only when needed; all stored exponents are <= 0, so no
+    intermediate value can overflow.
     """
     m = P.shape[0]
     n = Q.shape[0]
@@ -246,52 +288,89 @@ def chunked_statistics(
         rr = torch.arange(r0, r1, device=device)
         cc = torch.arange(c0, c1, device=device)
 
-        # ---- full-candidate row LSE (image -> text) ----
+        # ---- full-candidate row stats (image -> text) ----
         t_row_max = T.max(dim=1).values
-        t_row_lse = torch.logsumexp(T, dim=1)
-        old_row_max = row_max[rr]
-        new_row_max = torch.maximum(old_row_max, t_row_max)
-        row_sum[rr] = (
-            row_sum[rr] * torch.exp(old_row_max - new_row_max)
-            + torch.exp(t_row_lse - new_row_max)
-        )
-        row_max[rr] = new_row_max
+        t_row_sum = torch.exp(T - t_row_max.unsqueeze(1)).sum(dim=1)
+        _merge_running_max(row_max, row_sum, rr, t_row_max, t_row_sum)
 
-        # ---- full-candidate column LSE (text -> image) ----
+        # ---- full-candidate column stats (text -> image) ----
         t_col_max = T.max(dim=0).values
-        t_col_lse = torch.logsumexp(T, dim=0)
-        old_col_max = col_max[cc]
-        new_col_max = torch.maximum(old_col_max, t_col_max)
-        col_sum[cc] = (
-            col_sum[cc] * torch.exp(old_col_max - new_col_max)
-            + torch.exp(t_col_lse - new_col_max)
-        )
-        col_max[cc] = new_col_max
+        t_col_sum = torch.exp(T - t_col_max.unsqueeze(0)).sum(dim=0)
+        _merge_running_max(col_max, col_sum, cc, t_col_max, t_col_sum)
 
-        # ---- positive-only row LSE ----
+        # ---- positive-only row stats; mask applied BEFORE exp ----
         mask_row = _row_positive_mask(r0, r1, c0, c1, pos_cols_by_row)
-        pt_max, pt_sum = _tile_positive_stats(T, mask_row, dim=1)
-        _merge_online(rp_max, rp_sum, rr, pt_max, pt_sum)
+        masked_row = torch.where(mask_row, T, torch.full_like(T, NEG_INF))
+        pr_max = masked_row.max(dim=1).values  # -inf on rows without a positive here
+        pr_safe = torch.where(torch.isfinite(pr_max), pr_max, torch.zeros_like(pr_max))
+        # Exponentiate only positive entries (via where, not via inf*0), so an
+        # all-negative tile contributes exactly 0 instead of NaN.
+        pr_exp = torch.where(
+            mask_row, torch.exp(T - pr_safe.unsqueeze(1)), torch.zeros_like(T)
+        )
+        pr_sum = pr_exp.sum(dim=1)
+        _merge_positive_sums(rp_max, rp_sum, rr, pr_max, pr_sum)
 
-        # ---- positive-only column LSE ----
+        # ---- positive-only column stats ----
         mask_col = _col_positive_mask(r0, r1, c0, c1, pos_rows_by_col)
-        pc_max, pc_sum = _tile_positive_stats(T, mask_col, dim=0)
-        _merge_online(cp_max, cp_sum, cc, pc_max, pc_sum)
+        masked_col = torch.where(mask_col, T, torch.full_like(T, NEG_INF))
+        pc_max = masked_col.max(dim=0).values
+        pc_safe = torch.where(torch.isfinite(pc_max), pc_max, torch.zeros_like(pc_max))
+        pc_exp = torch.where(
+            mask_col, torch.exp(T - pc_safe.unsqueeze(0)), torch.zeros_like(T)
+        )
+        pc_sum = pc_exp.sum(dim=0)
+        _merge_positive_sums(cp_max, cp_sum, cc, pc_max, pc_sum)
+    return {
+        "row_max": row_max,
+        "row_sum": row_sum,
+        "col_max": col_max,
+        "col_sum": col_sum,
+        "rp_max": rp_max,
+        "rp_sum": rp_sum,
+        "cp_max": cp_max,
+        "cp_sum": cp_sum,
+        "tile_count": n_tiles,
+    }
 
-    lse_row = row_max + torch.log(row_sum)
-    lp_row = rp_max + torch.log(rp_sum)
-    lse_col = col_max + torch.log(col_sum)
-    lp_col = cp_max + torch.log(cp_sum)
-    return lse_row, lp_row, lse_col, lp_col, n_tiles
+
+def stable_loss_lines(
+    full_max: torch.Tensor,
+    full_sum: torch.Tensor,
+    pos_max: torch.Tensor,
+    pos_sum: torch.Tensor,
+) -> torch.Tensor:
+    """Per-line NLL of the positive probability sum, without LSE cancellation.
+
+    The textbook form ``lse(full) - lse(positives)`` subtracts two numbers
+    whose magnitude is the score magnitude: at tied scores of ``2**55`` the
+    ``log(#candidates)`` gap is below float64 rounding and the loss silently
+    becomes 0.  The algebraically identical but numerically safe form is::
+
+        log(full_sum) - log(pos_sum) + (full_max - pos_max)
+
+    The dominant ``full_max - pos_max`` term is kept as a *difference of the
+    two maxima* (exact up to float64 rounding), never as
+    ``exp(pos_max - full_max)`` -- the latter underflows to 0 on an 800-point
+    gap and would turn the loss into +inf.  Equivalently, the only division
+    happens between count-scale shifted sums (O(1)..O(batch size)), so the
+    result stays accurate both at tied ``2**55`` scores and under extreme
+    positive/negative separation.
+    """
+    return (
+        torch.log(full_sum)
+        - torch.log(pos_sum)
+        + (full_max - pos_max)
+    )
 
 
 class ChunkedBidirLoss(torch.autograd.Function):
-    """Custom autograd op implementing the chunked bidirectional loss.
+    """Custom autograd op implementing the chunked, overflow-proof loss.
 
     Forward computes the scalar loss (plus the two side means as auxiliary
     outputs) with the bounded tile pass.  Backward replays tiles, forms the
-    exact score gradient tile-by-tile and accumulates ``grad_P`` / ``grad_Q``
-    through small chunk matmuls.
+    exact analytic score gradient tile-by-tile with max-shift exponentials and
+    accumulates ``grad_P`` / ``grad_Q`` through small chunk matmuls.
     """
 
     @staticmethod
@@ -312,22 +391,57 @@ class ChunkedBidirLoss(torch.autograd.Function):
         ctx.cap = cap
 
         with torch.no_grad():
-            lse_row, lp_row, lse_col, lp_col, n_tiles = chunked_statistics(
+            stats = chunked_statistics(
                 P, Q, pos_cols_by_row, pos_rows_by_col, cap
             )
-            loss_i2t = (lse_row - lp_row).mean()
-            loss_t2i = (lse_col - lp_col).mean()
+            n_tiles = stats["tile_count"]
+
+            # Loss via the cancellation-safe formulation (see stable_loss_lines):
+            # never subtract two score-magnitude log-sum-exps.
+            loss_i2t = stable_loss_lines(
+                stats["row_max"], stats["row_sum"],
+                stats["rp_max"], stats["rp_sum"],
+            ).mean()
+            loss_t2i = stable_loss_lines(
+                stats["col_max"], stats["col_sum"],
+                stats["cp_max"], stats["cp_sum"],
+            ).mean()
             loss = 0.5 * (loss_i2t + loss_t2i)
 
+            if not (
+                torch.isfinite(loss).item()
+                and torch.isfinite(loss_i2t).item()
+                and torch.isfinite(loss_t2i).item()
+            ):
+                raise NonFiniteComputationError(
+                    "forward",
+                    "non-finite loss produced (a pairwise score is outside the "
+                    "finite float64 range); rejecting the step without touching "
+                    "the weights",
+                )
+
         ctx.n_tiles = n_tiles
-        ctx.save_for_backward(P, Q, lse_row, lp_row, lse_col, lp_col)
-        # Return the total first (this is what the caller differentiates);
-        # the two side means are auxiliary values for reporting only.
+        # Save the max-shift accumulators (O(M+N) scalars), never a score matrix.
+        ctx.save_for_backward(
+            P, Q,
+            stats["row_max"], stats["row_sum"],
+            stats["col_max"], stats["col_sum"],
+            stats["rp_max"], stats["rp_sum"],
+            stats["cp_max"], stats["cp_sum"],
+        )
+        # Total first (this is what the caller differentiates); the two side
+        # means are auxiliary values for reporting only.
         return loss.detach(), loss_i2t.detach(), loss_t2i.detach()
 
     @staticmethod
     def backward(ctx, grad_loss, grad_i2t=None, grad_t2i=None):
-        P, Q, lse_row, lp_row, lse_col, lp_col = ctx.saved_tensors
+        (
+            P, Q,
+            row_max, row_sum,
+            col_max, col_sum,
+            rp_max, rp_sum,
+            cp_max, cp_sum,
+        ) = ctx.saved_tensors
         m, n, cap = ctx.m, ctx.n, ctx.cap
         pos_cols_by_row = ctx.pos_cols_by_row
         pos_rows_by_col = ctx.pos_rows_by_col
@@ -347,20 +461,28 @@ class ChunkedBidirLoss(torch.autograd.Function):
                 # matrix: at most cap pairwise scores are live here.
                 T = P[r0:r1] @ Q[c0:c1].t()
                 rr = torch.arange(r0, r1, device=P.device)
-                cc = torch.arange(c0, c1, device=P.device)
+                cc = torch.arange(c0, c1, device=Q.device)
 
-                # Full-candidate softmax probabilities restricted to tile.
-                p_row = torch.exp(T - lse_row[rr].unsqueeze(1))
-                p_col = torch.exp(T - lse_col[cc].unsqueeze(0))
+                # Full-candidate softmax probabilities via the *line* maximum.
+                # Every exponent is <= 0, so this cannot overflow even when a
+                # tile lacks the maximising entry (it just underflows to 0).
+                p_row = torch.exp(T - row_max[rr].unsqueeze(1)) / row_sum[rr].unsqueeze(1)
+                p_col = torch.exp(T - col_max[cc].unsqueeze(0)) / col_sum[cc].unsqueeze(0)
 
-                # Positive distributions restricted to tile.
+                # Positive softmax distributions, again max-shifted and with
+                # the mask applied inside the exponential (via where, never
+                # inf * 0), so all-negative tiles stay exactly zero.
                 mask_row = _row_positive_mask(r0, r1, c0, c1, pos_cols_by_row)
-                q_row = mask_row.to(T.dtype) * torch.exp(
-                    T - lp_row[rr].unsqueeze(1)
+                q_row = torch.where(
+                    mask_row,
+                    torch.exp(T - rp_max[rr].unsqueeze(1)) / rp_sum[rr].unsqueeze(1),
+                    torch.zeros_like(T),
                 )
                 mask_col = _col_positive_mask(r0, r1, c0, c1, pos_rows_by_col)
-                q_col = mask_col.to(T.dtype) * torch.exp(
-                    T - lp_col[cc].unsqueeze(0)
+                q_col = torch.where(
+                    mask_col,
+                    torch.exp(T - cp_max[cc].unsqueeze(0)) / cp_sum[cc].unsqueeze(0),
+                    torch.zeros_like(T),
                 )
 
                 # dL/dS for this tile (see module docstring).
@@ -371,6 +493,13 @@ class ChunkedBidirLoss(torch.autograd.Function):
                 # Accumulate projection-feature gradients chunk by chunk.
                 grad_P[r0:r1] += G_t @ Q[c0:c1]
                 grad_Q[c0:c1] += G_t.t() @ P[r0:r1]
+
+            if not (torch.isfinite(grad_P).all() and torch.isfinite(grad_Q).all()):
+                raise NonFiniteComputationError(
+                    "backward",
+                    "non-finite tower-input gradient produced; rejecting the "
+                    "step without touching the weights",
+                )
 
         return (
             grad_P,

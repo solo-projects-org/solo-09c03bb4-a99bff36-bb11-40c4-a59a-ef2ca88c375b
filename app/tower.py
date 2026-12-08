@@ -14,6 +14,7 @@ never touches the weights.
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -22,7 +23,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .chunked_loss import ChunkedBidirLoss, build_positive_index_lists, tile_count
+from .chunked_loss import (
+    ChunkedBidirLoss,
+    NonFiniteComputationError as KernelNonFiniteError,
+    build_positive_index_lists,
+    tile_count,
+)
 from .config import Settings, settings as default_settings
 
 
@@ -53,6 +59,17 @@ class FeatureDimError(TrainingStepError):
 
 class NonFiniteFeatureError(TrainingStepError):
     code = "NON_FINITE_FEATURES"
+
+
+class NonFiniteComputationError(TrainingStepError):
+    """A score/loss/gradient/updated weight left the finite float64 range.
+
+    The whole step is rejected with HTTP 422 and neither tower weight nor the
+    step counter is modified, so the next valid batch is indistinguishable
+    from a run in which this request was never sent.
+    """
+
+    code = "NON_FINITE_COMPUTATION"
 
 
 class DualTower(nn.Module):
@@ -273,38 +290,79 @@ class TrainingState:
             lr = float(
                 self.config.learning_rate if learning_rate is None else learning_rate
             )
+            if not math.isfinite(lr):
+                raise TrainingStepError(
+                    "learning_rate must be a finite float64 number"
+                )
 
             # 3) Forward + backward through the bounded chunked kernel.
             #    Only the projection parameters carry grads; features are
-            #    plain inputs.
+            #    plain inputs.  Everything below happens BEFORE any weight
+            #    mutation, so any rejection is a whole-step rollback.
             self.tower.zero_grad(set_to_none=True)
-            P = F.linear(X, self.tower.image_proj.weight)
-            Q = F.linear(Y, self.tower.text_proj.weight)
-            loss_out, loss_i2t_out, loss_t2i_out = ChunkedBidirLoss.apply(
-                P, Q, pos_txt, pos_img, m, n, int(score_cap)
-            )
-            loss_out.backward()
+            try:
+                P = F.linear(X, self.tower.image_proj.weight)
+                Q = F.linear(Y, self.tower.text_proj.weight)
+                if not (torch.isfinite(P).all() and torch.isfinite(Q).all()):
+                    raise NonFiniteComputationError(
+                        "projection",
+                        "a projected image/text embedding is outside the finite "
+                        "float64 range (the pairwise dot-product scores cannot be "
+                        "computed safely); step rejected, weights unchanged",
+                    )
+                loss_out, loss_i2t_out, loss_t2i_out = ChunkedBidirLoss.apply(
+                    P, Q, pos_txt, pos_img, m, n, int(score_cap)
+                )
+                loss_out.backward()
+            except KernelNonFiniteError as exc:
+                self.tower.zero_grad(set_to_none=True)
+                raise NonFiniteComputationError(exc.stage, exc.reason) from exc
 
             grad_img = self.tower.image_proj.weight.grad
             grad_txt = self.tower.text_proj.weight.grad
             if grad_img is None or grad_txt is None:
-                raise RuntimeError("projection gradients were not produced")
+                self.tower.zero_grad(set_to_none=True)
+                raise NonFiniteComputationError(
+                    "backward", "projection gradients were not produced"
+                )
+            if not (torch.isfinite(grad_img).all() and torch.isfinite(grad_txt).all()):
+                self.tower.zero_grad(set_to_none=True)
+                raise NonFiniteComputationError(
+                    "backward",
+                    "a tower weight gradient is outside the finite float64 range; "
+                    "step rejected, weights unchanged",
+                )
 
             loss_val = float(loss_out.detach().item())
             li2t = float(loss_i2t_out.detach().item())
             lt2i = float(loss_t2i_out.detach().item())
+            if not (math.isfinite(loss_val) and math.isfinite(li2t) and math.isfinite(lt2i)):
+                self.tower.zero_grad(set_to_none=True)
+                raise NonFiniteComputationError(
+                    "forward", "the computed loss is outside the finite float64 range"
+                )
             gi_list = grad_img.detach().tolist()
             gt_list = grad_txt.detach().tolist()
 
             # 4) One joint SGD update with THIS gradient pair, both towers
-            #    together.  The update is the only mutation of the weights and
-            #    happens after all computation succeeded, so any failure above
-            #    leaves the previous weights intact (whole-step rollback).
+            #    together.  The candidates are validated BEFORE they touch the
+            #    live weights: an overflowing update rejects the whole step and
+            #    leaves both towers (and the step counter) at their old values.
             sgd_applied = lr > 0.0
             if sgd_applied:
+                new_img = self.tower.image_proj.weight.detach() - lr * grad_img.detach()
+                new_txt = self.tower.text_proj.weight.detach() - lr * grad_txt.detach()
+                if not (torch.isfinite(new_img).all() and torch.isfinite(new_txt).all()):
+                    self.tower.zero_grad(set_to_none=True)
+                    raise NonFiniteComputationError(
+                        "sgd_update",
+                        "applying W <- W - learning_rate * grad would push a tower "
+                        "weight outside the finite float64 range; step rejected, "
+                        "weights and step counter unchanged",
+                    )
                 with torch.no_grad():
-                    self.tower.image_proj.weight.add_(grad_img, alpha=-lr)
-                    self.tower.text_proj.weight.add_(grad_txt, alpha=-lr)
+                    self.tower.image_proj.weight.copy_(new_img)
+                    self.tower.text_proj.weight.copy_(new_txt)
             image_after = self.tower.image_proj.weight.detach().tolist()
             text_after = self.tower.text_proj.weight.detach().tolist()
 

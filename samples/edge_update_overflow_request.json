@@ -1,0 +1,81 @@
+{
+  "_comment": "Update-overflow case: finite features/scores/gradients, but the SGD candidate W - learning_rate*grad overflows float64 (gradient ~O(10) times learning_rate 1e308). The API must return 422 NON_FINITE_COMPUTATION and keep both tower weights and the step counter unchanged.",
+  "image_features": [
+    [
+      37.0,
+      -21.0,
+      88.0,
+      5.0,
+      -64.0,
+      12.0
+    ],
+    [
+      37.0,
+      -21.0,
+      88.0,
+      5.0,
+      -64.0,
+      12.0
+    ],
+    [
+      -74.0,
+      52.0,
+      19.0,
+      -91.0,
+      33.0,
+      46.0
+    ],
+    [
+      -74.0,
+      52.0,
+      19.0,
+      -91.0,
+      33.0,
+      46.0
+    ]
+  ],
+  "image_ids": [
+    "ART-A",
+    "ART-A",
+    "ART-B",
+    "ART-B"
+  ],
+  "text_features": [
+    [
+      15.0,
+      -83.0,
+      42.0,
+      67.0,
+      -28.999999999999996
+    ],
+    [
+      15.0,
+      -83.0,
+      42.0,
+      67.0,
+      -28.999999999999996
+    ],
+    [
+      91.0,
+      8.0,
+      -55.00000000000001,
+      24.0,
+      71.0
+    ],
+    [
+      91.0,
+      8.0,
+      -55.00000000000001,
+      24.0,
+      71.0
+    ]
+  ],
+  "text_ids": [
+    "ART-A",
+    "ART-A",
+    "ART-B",
+    "ART-B"
+  ],
+  "score_cap": 1,
+  "learning_rate": 1e+308
+}

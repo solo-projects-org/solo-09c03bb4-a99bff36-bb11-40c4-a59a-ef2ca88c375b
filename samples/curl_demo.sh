@@ -13,6 +13,9 @@ BASE_URL="${1:-${BASE_URL:-http://localhost:8000}}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CROSS="$ROOT/samples/cross_block_request.json"
 MISSING="$ROOT/samples/missing_positive_request.json"
+GAP800="$ROOT/samples/edge_gap800_request.json"
+TIED="$ROOT/samples/edge_tied_2p55_request.json"
+OVERFLOW="$ROOT/samples/edge_update_overflow_request.json"
 
 summary_jq='{ok, step, loss, loss_image_to_text, loss_text_to_image,
   score_cap, tile_count, pair_count, batch, learning_rate, sgd_applied,
@@ -64,5 +67,32 @@ jq '. + {score_cap: 2, learning_rate: 0}' "$CROSS" \
   | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \
   | jq '{loss, score_cap, tile_count, step}'
 
+echo; echo "==> Numeric edge case 1: negatives 800 points above positives (cap=1)"
+echo "    Both directional losses must be 800 with finite gradients."
+jq '. + {score_cap: 1, learning_rate: 0}' "$GAP800" \
+  | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \
+  | jq '{loss, loss_image_to_text, loss_text_to_image, tile_count,
+         img_grad_max_abs: ([.image_tower.weight_grad[][] | if . < 0 then -. else . end] | max),
+         txt_grad_max_abs: ([.text_tower.weight_grad[][] | if . < 0 then -. else . end] | max)}'
+
+echo; echo "==> Numeric edge case 2: all pairwise scores tied at 2**55 (cap=1)"
+echo "    Loss must be log(2) = 0.6931471805599453 and both gradients exactly 0."
+jq '. + {score_cap: 1, learning_rate: 0}' "$TIED" \
+  | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \
+  | jq '{loss, loss_image_to_text, loss_text_to_image, tile_count,
+         img_grad_max_abs: ([.image_tower.weight_grad[][] | if . < 0 then -. else . end] | max),
+         txt_grad_max_abs: ([.text_tower.weight_grad[][] | if . < 0 then -. else . end] | max)}'
+
+echo; echo "==> Update overflow: finite batch but lr*grad overflows float64"
+echo "    Expect HTTP 422 NON_FINITE_COMPUTATION; weights and step counter unchanged."
+OVF_RESP="$(mktemp)"
+OVF_CODE="$(curl -sS -o "$OVF_RESP" -w '%{http_code}' -X POST "$BASE_URL/v1/train/step" \
+  -H 'Content-Type: application/json' --data @"$OVERFLOW")"
+echo "HTTP_STATUS=$OVF_CODE"
+jq '{error: .error}' "$OVF_RESP"
+rm -f "$OVF_RESP"
+curl -sS "$BASE_URL/v1/state" | jq '{ok, step_count}'
+
 echo; echo "Done. Strict numeric assertions (<=1e-6) and rollback checks:"
 echo "    BASE_URL=$BASE_URL python scripts/live_check.py"
+echo "    BASE_URL=$BASE_URL python scripts/edge_align_check.py"

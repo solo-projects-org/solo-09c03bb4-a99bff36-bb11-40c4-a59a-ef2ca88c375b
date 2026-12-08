@@ -1,6 +1,70 @@
 # 验收报告：藏品图文检索双塔单步训练 API
 
-日期：2026-12-08　工作区：`/workspace`（git 分支 `main`，初始提交 `5e74021`，本任务新增全部文件尚未提交）
+日期：2026-12-08　工作区：`/workspace`（git 分支 `main`，初始提交 `63c7818`，本任务全部文件尚未提交）
+
+---
+
+# 本次修复（数值稳定性 + 非有限值整步退回）
+
+## A. 复现到的三个真实缺陷（修复前实测）
+
+1. **成对分数全相等且很大（`s_ij ≡ 2**55`）损失被算成 0**。两个 log-sum-exp 都舍入
+   到同一个浮点值，`lse_full − lse_pos` 把真实的 `log(2)` 消成 0；反向
+   `exp(s − lse)` 每项舍入为 1（应各为 1/N），产生约 `2**54` 的虚假大梯度（实测
+   图塔输入梯度最大绝对值 1.8e16）。正确结果是损失 `log(2)=0.6931471805599453`、
+   两塔梯度恰为 0。
+2. **负例比正例高 800 分时出现 NaN，并污染后续所有批次**。不含行/列最大值的块上
+   `exp(s − lse_tile)` 溢出成 `+inf`，掩码再乘一次得到 `inf × 0 = NaN`。经 HTTP
+   实测：该请求返回 **500**（NaN 无法 JSON 序列化），两塔权重被写成 `null`、
+   `step_count` 仍前移，**之后每个正常批次都 500**，服务不可恢复。
+3. **溢出分数/更新被静默接受**。如点积达 1e308 量级时旧内核不做有限性校验，返回
+   非有限或失真的数值而不报错。
+
+## B. 修复内容（沿用 CPU float64 与原训练损失定义，未改接口形状）
+
+- `app/chunked_loss.py` 重写为**纯最大值平移（max-shift）稳定内核**，前向反向都遵守
+  `score_cap`（`cap=1` 仍逐单分数分块）：
+  - 所有指数都是 `exp(s − 该行/列运行最大值)`，指数恒 `≤ 0`，数学上不会上溢；
+  - 正例掩码作用在指数之前（`where(mask, exp(...), 0)`），杜绝 `inf × 0 = NaN`；
+  - 损失改为计数尺度等价式
+    `log(sum_full) − log(sum_pos) + (max_full − max_pos)`，不再相减两个同量级 LSE，
+    既保住 `2**55` 同分下的 `log(2)`，也避免 800 分差距下 `exp` 下溢成 0；
+  - 在线分块合并按块携带“块内平移和”，保证任意 cap（含单块、多块、宽度 1）结果一致；
+  - 新增 `NonFiniteComputationError`，前向损失/反向梯度非有限时在改权重前抛出。
+- `app/tower.py`：新增 422 错误码 `NON_FINITE_COMPUTATION`，在**任何权重改动之前**
+  依次校验投影嵌入（stage=`projection`）、前向损失（`forward`）、两塔梯度
+  （`backward`）；SGD 改为先算候选 `W − lr·g` 并校验有限（`sgd_update`）再 `copy_`
+  落盘；学习率非有限直接拒绝。任何拒绝都清空临时梯度，两塔权重与 `step_count`
+  保持原值。`app/main.py` 既有 422 映射自动覆盖新异常，无需改路由。
+- 新增样例（`scripts/gen_edge_samples.py` 按固定权重反解特征生成）：
+  `edge_gap800_request.json`、`edge_tied_2p55_request.json`、
+  `edge_update_overflow_request.json`；新增 `scripts/edge_align_check.py`；
+  `samples/curl_demo.sh`、`run_checks.sh`、`README.md`、`samples/README.md` 同步更新。
+
+## C. 本次实测（本机 CPU，Python 3.11.2 / torch 2.5.1+cpu / float64）
+
+- 全套 **pytest 77 passed**（原 56 项全部保留通过，新增 21 项数值边界/422 回归）。
+- 两组边界小样例整批对照独立全矩阵稳定参考，cap ∈ {1,2,3,4,16}，双向损失、总损失、
+  两塔梯度的**最大绝对差全部 0.000e+00**（阈值 1e-6）；解析锚点：800 分差距损失=800、
+  `2**55` 同分损失=`log(2)` 且两塔梯度恰为 0，且各 cap 数值完全相同。
+- 更新溢出请求实测 `HTTP 422 NON_FINITE_COMPUTATION`（stage=`sgd_update`），权重与
+  步号不变；其后正常批次与全新 reset 后直接发同一批次的损失/梯度/更新权重**逐元素相同**。
+- 真实 uvicorn + HTTP（容器同款 CMD）下 curl 复现：cap=1 的两组边界样例结果正确、
+  溢出请求 422；常规 `live_check.py` 仍全部 PASS（cap=1/2/8 差 ~1e-16/1e-17，
+  SGD 公式差 0）。说明修复未改变正常输入的数值结果。
+
+## D. 余项
+
+- 本沙箱**无 Docker CLI / 守护进程**（`docker: command not found`、无
+  `/var/run/docker.sock`，无 sudo），无法实际执行 `docker compose up --build`；已做
+  替代验证：compose YAML/Dockerfile 静态结构未改动且可解析，容器 CMD 即实测通过的
+  `uvicorn app.main:app`，依赖与本机 `/tmp/pylibs` 同版本。有 Docker 的环境执行
+  `docker compose up --build && bash samples/curl_demo.sh` 即可复现。
+- 依赖装在沙箱临时目录 `/tmp/pylibs`（系统 Python 无 pip/venv，用 get-pip 隔离安装），
+  仓库本身不含环境与 torch wheel。
+
+---
+
 
 ## 1. 需求逐条落实
 
